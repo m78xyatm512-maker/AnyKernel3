@@ -18,22 +18,14 @@
 # 移植均为内容检测：已包含则跳过，重复执行幂等；上游 builtin 自行同步
 # UAPI 后同样自动跳过。
 #
-# 用法: sync_uapi.sh [KernelSU 目录]（调用方工作目录需为 $KERNEL_ROOT，
-#       需可访问官方仓库 raw.githubusercontent.com）
+# 用法: sync.sh [KernelSU 目录]（调用方工作目录需为 $KERNEL_ROOT，
+#       需可访问官方源码仓库 git.zako.shirkneko.top）
 
 set -eo pipefail
 
 KSU_DIR="${1:-KernelSU}"
 
 fail() {
-  if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-    echo "::warning title=SukiSU-Nova UAPI 同步已跳过::$1"
-    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      echo "" >> "$GITHUB_STEP_SUMMARY"
-      echo "> ⏭️ **SukiSU-Nova UAPI 同步** 已自动跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit 0
-  fi
   echo "::error::$1"
   exit 1
 }
