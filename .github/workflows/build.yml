@@ -499,22 +499,88 @@ jobs:
           case "${{ inputs.ksu_variant }}" in
             "SukiSU-Nova")
               echo "添加 ${{ inputs.ksu_variant }}..."
-              curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s -- "$BRANCH"
-              # 内核侧 KSU 版本对齐官方最新上传 Manager 构建（30000 + main 提交数 + 996）。
-              # 上游 kernel/kbuild-config/version.mk 已按 REPO_BRANCH（默认 main）的提交数计算，
-              # 与按 main 构建的管理器天然一致，因此只需确认该提交可用，无需再改写源码。
-              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "builtin" ]; then
-                echo "SukiSU-Nova 使用自定义提交（$BRANCH），跳过管理器版本对齐"
-              elif [ -n "$KSU_COMMIT" ]; then
-                if ! git -C KernelSU fetch origin "$KSU_COMMIT" 2>/dev/null; then
-                  echo "官方构建提交 $KSU_COMMIT 已存在于本地克隆，跳过 fetch"
+              SUKISU_REPO="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git"
+              SUKISU_API="https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU"
+              clone_sukisu() {
+                local ref="$1"
+                rm -rf KernelSU
+                if git clone --depth 1 --single-branch --no-tags --filter=blob:none --sparse \
+                    -b "$ref" "$SUKISU_REPO" KernelSU 2>/dev/null \
+                    && git -C KernelSU sparse-checkout set kernel uapi; then
+                  return 0
                 fi
-                if ! git -C KernelSU cat-file -e "$KSU_COMMIT^{commit}" 2>/dev/null; then
-                  echo "::error::官方构建提交 $KSU_COMMIT 不在 KernelSU 仓库中，无法对齐版本来源"
+                rm -rf KernelSU
+                mkdir -p KernelSU
+                git -C KernelSU init -q
+                git -C KernelSU remote add origin "$SUKISU_REPO"
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                if git -C KernelSU fetch --depth 1 --no-tags --filter=blob:none origin "$ref" 2>/dev/null; then
+                  git -C KernelSU checkout -q --detach FETCH_HEAD
+                  return 0
+                fi
+                rm -rf KernelSU
+                git clone --filter=blob:none --no-checkout --no-tags "$SUKISU_REPO" KernelSU
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                git -C KernelSU checkout -q --detach "$ref"
+              }
+              for attempt in 1 2 3; do
+                if clone_sukisu "$BRANCH"; then
+                  break
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  echo "::error::拉取 SukiSU-Nova ($BRANCH) 失败"
                   exit 1
                 fi
-                echo "SukiSU-Nova 内核版本由上游按 main 提交数计算（$((30000 + $(git -C KernelSU rev-list --count "$KSU_COMMIT") + 996))），与管理器 $KSU_COMMIT 一致"
+                echo "::warning::拉取 SukiSU-Nova ($BRANCH) 失败（第 $attempt/3 次），10 秒后重试..."
+                sleep 10
+              done
+
+              # 挂载到内核驱动树（等价于上游 kernel/setup.sh，避免其全量 git clone）
+              DRIVER_DIR="$KERNEL_ROOT/common/drivers"
+              ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+              grep -q "obj-.*CONFIG_KSU.*kernelsu/" "$DRIVER_DIR/Makefile" || \
+                printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+              if ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"; then
+                sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
               fi
+
+              # 通过上游 API 查询提交计数与最新正式标签，避免浅克隆依赖完整历史，
+              # 同时固定进 version.mk / Kbuild，防止编译期触发 fetch --unshallow 或重复请求上游。
+              SUKISU_COUNT_REF="main"
+              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "builtin" ]; then
+                echo "SukiSU-Nova 使用自定义提交（$BRANCH），跳过管理器版本对齐"
+                SUKISU_COUNT_REF="$BRANCH"
+              elif [ -n "$KSU_COMMIT" ]; then
+                SUKISU_COUNT_REF="$KSU_COMMIT"
+              fi
+              SUKISU_HDR=$(mktemp)
+              if curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
+                  --data-urlencode "sha=$SUKISU_COUNT_REF" --data "limit=1" \
+                  -D "$SUKISU_HDR" -o /dev/null "$SUKISU_API/commits"; then
+                SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | tail -n 1)
+              else
+                SUKISU_MAIN_COMMIT_COUNT=""
+              fi
+              rm -f "$SUKISU_HDR"
+              if [ -n "$KSU_COMMIT" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "builtin" ]; }; then
+                if ! [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                  echo "::error::无法从 SukiSU 上游 API 验证提交 $KSU_COMMIT"
+                  exit 1
+                fi
+                echo "SukiSU-Nova 内核版本由上游按 main 提交数计算（$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))），与管理器 $KSU_COMMIT 一致"
+              fi
+              SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/releases/latest" 2>/dev/null \
+                | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              if [ -z "$SUKISU_RELEASE_TAG" ]; then
+                SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/tags?limit=10" 2>/dev/null \
+                  | grep -o '"name":"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              fi
+              if [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                echo "SUKISU_MAIN_COMMIT_COUNT=$SUKISU_MAIN_COMMIT_COUNT" >> "$GITHUB_ENV"
+              fi
+              export SUKISU_MAIN_COMMIT_COUNT SUKISU_RELEASE_TAG
               bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu
               ;;
             "BakaSU")
@@ -675,8 +741,13 @@ jobs:
           }
 
           SUSFS_BRANCH="gki-${{ inputs.android_version }}-${{ inputs.kernel_version }}"
-          echo "克隆 SUSFS (分支: $SUSFS_BRANCH)..."
-          clone_susfs_with_retry https://gitlab.com/simonpunk/susfs4ksu.git \
+          if [ "$SUSFS_BRANCH" = "gki-android17-6.18" ]; then
+            SUSFS_REPO="https://github.com/LingLuo17/susfs4ksu.git"
+          else
+            SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
+          fi
+          echo "克隆 SUSFS (分支: $SUSFS_BRANCH, 仓库: $SUSFS_REPO)..."
+          clone_susfs_with_retry "$SUSFS_REPO" \
             || susfs_clone_failed "$SUSFS_BRANCH"
 
           CONFIG_FILE="config/config"
@@ -699,8 +770,14 @@ jobs:
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           KSU_VERSION=""
-          if [ -n "${{ inputs.ksu_commit }}" ] && [ -d KernelSU/.git ]; then
-            KSU_COUNT=$(git -C KernelSU rev-list --count "${{ inputs.ksu_commit }}" 2>/dev/null || echo "")
+          if [ -n "${{ inputs.ksu_commit }}" ]; then
+            if [ "${{ inputs.ksu_variant }}" = "SukiSU-Nova" ] && [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+              KSU_COUNT="$SUKISU_MAIN_COMMIT_COUNT"
+            elif [ -d KernelSU/.git ]; then
+              KSU_COUNT=$(git -C KernelSU rev-list --count "${{ inputs.ksu_commit }}" 2>/dev/null || echo "")
+            else
+              KSU_COUNT=""
+            fi
             if [ -n "$KSU_COUNT" ]; then
               case "${{ inputs.ksu_variant }}" in
                 SukiSU-Nova) KSU_VERSION=$((30000 + KSU_COUNT + 996)) ;;
@@ -778,7 +855,7 @@ jobs:
           # NoMount 在 fs/ 层注册子系统，不依赖传统挂载点，可与任意 KSU 变体及 SUSFS 共存。
           # 必须在「备份基准 defconfig」之后追加 CONFIG_NOMOUNT，6.1+ 的 bazel fragment 才能捕获。
           set -euo pipefail
-          NOMOUNT_SETUP_URL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh"
+          NOMOUNT_SETUP_URL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
 
           nomount_cleanup() {
             curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" \
@@ -790,8 +867,8 @@ jobs:
             exit 1
           }
 
-          echo "拉取并执行 NoMount 上游集成脚本 (dev)..."
-          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" | bash -s -- dev; then
+          echo "拉取并执行 NoMount 上游集成脚本 (master)..."
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" | bash -s -- master; then
             nomount_fail "NoMount 集成脚本执行失败"
           fi
           [ -L "fs/nomount" ] || nomount_fail "NoMount 集成后 fs/nomount 软链接缺失"
@@ -1146,20 +1223,16 @@ jobs:
         if: inputs.use_zram
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
-          # 6.12 及以上暂无上游 ZRAM 补丁源，选择该功能时明确失败。
-          case "${{ inputs.kernel_version }}" in
-            6.12|6.18)
-              echo "::error::内核 ${{ inputs.kernel_version }} 暂无 ZRAM 补丁源，无法启用 ZRAM 功能"
-              exit 1
-              ;;
-          esac
           # 前置检查：所有补丁资源必须存在，避免修改到一半再失败
-          # 版本补丁来源：SukiSU_patch/other/zram/zram_patch/<ver>
+          # 版本补丁来源：优先仓库自带 zram/<ver>，回退 SukiSU_patch/other/zram/zram_patch/<ver>
           pick_zram_patch() {
             local name="$1"
-            local path="$SUKISU_PATCHES/other/zram/zram_patch/${{ inputs.kernel_version }}/$name"
-            if [ -f "$path" ]; then
-              echo "$path"
+            local local_path="$ZZH_PATCHES/zram/${{ inputs.kernel_version }}/$name"
+            local upstream_path="$SUKISU_PATCHES/other/zram/zram_patch/${{ inputs.kernel_version }}/$name"
+            if [ -f "$local_path" ]; then
+              echo "$local_path"
+            elif [ -f "$upstream_path" ]; then
+              echo "$upstream_path"
             else
               echo ""
             fi
@@ -1167,14 +1240,21 @@ jobs:
           LZ4KD_PATCH=$(pick_zram_patch lz4kd.patch)
           LZ4K_OPLUS_PATCH=$(pick_zram_patch lz4k_oplus.patch)
 
+          IS_MODERN_ZRAM=false
+          case "${{ inputs.kernel_version }}" in
+            6.12|6.18) IS_MODERN_ZRAM=true ;;
+          esac
+
           MISSING=""
-          [ -d "$ZZH_PATCHES/zram/lz4" ] || MISSING="$MISSING zram/lz4"
-          [ -f "$ZZH_PATCHES/zram/apply_lz4_neon.sh" ] || MISSING="$MISSING zram/apply_lz4_neon.sh"
-          [ -d "$ZZH_PATCHES/zram/include/linux" ] || MISSING="$MISSING zram/include/linux"
+          if [ "$IS_MODERN_ZRAM" != "true" ]; then
+            [ -d "$ZZH_PATCHES/zram/lz4" ] || MISSING="$MISSING zram/lz4"
+            [ -f "$ZZH_PATCHES/zram/apply_lz4_neon.sh" ] || MISSING="$MISSING zram/apply_lz4_neon.sh"
+            [ -d "$ZZH_PATCHES/zram/include/linux" ] || MISSING="$MISSING zram/include/linux"
+          fi
           [ -d "$SUKISU_PATCHES/other/zram/lz4k" ] || MISSING="$MISSING SukiSU_patch/other/zram/lz4k"
           [ -d "$SUKISU_PATCHES/other/zram/lz4k_oplus" ] || MISSING="$MISSING SukiSU_patch/other/zram/lz4k_oplus"
-          [ -n "$LZ4KD_PATCH" ] || MISSING="$MISSING SukiSU_patch/other/zram/zram_patch/${{ inputs.kernel_version }}/lz4kd.patch"
-          [ -n "$LZ4K_OPLUS_PATCH" ] || MISSING="$MISSING SukiSU_patch/other/zram/zram_patch/${{ inputs.kernel_version }}/lz4k_oplus.patch"
+          [ -n "$LZ4KD_PATCH" ] || MISSING="$MISSING zram/${{ inputs.kernel_version }}/lz4kd.patch"
+          [ -n "$LZ4K_OPLUS_PATCH" ] || MISSING="$MISSING zram/${{ inputs.kernel_version }}/lz4k_oplus.patch"
           if [ -n "$MISSING" ]; then
             echo "::error::缺少 ZRAM 补丁资源:$MISSING"
             exit 1
@@ -1185,23 +1265,44 @@ jobs:
             exit 1
           }
 
-          echo "升级 LZ4..."
-          rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
+          if [ "$IS_MODERN_ZRAM" != "true" ]; then
+            echo "升级 LZ4..."
+            rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
 
-          cp -r $ZZH_PATCHES/zram/lz4/* ./lib/lz4/
-          cp -r $ZZH_PATCHES/zram/include/linux/* ./include/linux/
-          if ! bash $ZZH_PATCHES/zram/apply_lz4_neon.sh; then
-            zram_step_fail "apply_lz4_neon.sh 执行失败"
-          fi
+            cp -r $ZZH_PATCHES/zram/lz4/* ./lib/lz4/
+            cp -r $ZZH_PATCHES/zram/include/linux/* ./include/linux/
+            if ! bash $ZZH_PATCHES/zram/apply_lz4_neon.sh; then
+              zram_step_fail "apply_lz4_neon.sh 执行失败"
+            fi
 
-          if [ -f "fs/f2fs/Makefile" ] && ! grep -qF "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" "fs/f2fs/Makefile"; then
-            echo "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" >> "fs/f2fs/Makefile"
+            if [ -f "fs/f2fs/Makefile" ] && ! grep -qF "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" "fs/f2fs/Makefile"; then
+              echo "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" >> "fs/f2fs/Makefile"
+            fi
+          else
+            # 6.12/6.18 启用 CONFIG_GENDWARFKSYMS 且 qcom/mtk/pixel 依赖流式 LZ4_* 符号，
+            # 保留原生 lib/lz4 与 include/linux/lz4.h 以确保 DWARF KMI CRC 与 erofs 不受影响。
+            echo "6.12/6.18 保留原生 lib/lz4（保护 gendwarfksyms KMI），集成 ZRAM 直连压缩后端..."
           fi
 
           cp -r $SUKISU_PATCHES/other/zram/lz4k/include/linux/* ./include/linux/
           cp -r $SUKISU_PATCHES/other/zram/lz4k/lib/* ./lib/
-          cp -r $SUKISU_PATCHES/other/zram/lz4k/crypto/* ./crypto/
+          if [ "$IS_MODERN_ZRAM" != "true" ]; then
+            cp -r $SUKISU_PATCHES/other/zram/lz4k/crypto/* ./crypto/
+          fi
           cp -r $SUKISU_PATCHES/other/zram/lz4k_oplus ./lib/
+
+          if [ "$IS_MODERN_ZRAM" = "true" ]; then
+            # 6.12/6.18 启用 -Werror=missing-prototypes，修复上游 lz4k/lz4kd 内部函数缺失 static。
+            sed -i 's/^inline unsigned encode_state_bytes_min(void)/static inline unsigned encode_state_bytes_min(void)/' lib/lz4k/lz4k_encode.c
+            sed -i 's/^int lz4kd_encode_delta_slow(/static int lz4kd_encode_delta_slow(/' lib/lz4kd/lz4kd_encode_delta.c
+            # 6.12/6.18 由 zram backend_lz4k_oplus 直连编解码库；移除依赖已废弃
+            # CRYPTO_ALG_TYPE_COMPRESS 接口的 lz4k.o 包装层（6.18 已彻底移除该接口）。
+            cat > lib/lz4k_oplus/Makefile <<'EOF'
+          obj-$(CONFIG_LZ4K_OPLUS) += lz4k_oplus.o
+
+          lz4k_oplus-y := lz4k_compress.o lz4k_decompress.o
+          EOF
+          fi
 
           cp "$LZ4KD_PATCH" ./lz4kd.patch
           if ! patch -p1 -F 3 < lz4kd.patch; then
@@ -1211,6 +1312,16 @@ jobs:
           cp "$LZ4K_OPLUS_PATCH" ./lz4k_oplus.patch
           if ! patch -p1 -F 3 < lz4k_oplus.patch; then
             echo "::warning::lz4k_oplus.patch 应用失败，可能已应用或上下文不匹配"
+          fi
+
+          # 6.18（2026-12 / LTS 起）将 zcomp_ops 的 create_ctx/destroy_ctx 拆分为
+          # create_cctx/destroy_cctx（无状态解压可省略 dctx 以支持并发共享解压）。
+          if [ "$IS_MODERN_ZRAM" = "true" ] && grep -q 'create_cctx' drivers/block/zram/zcomp.h 2>/dev/null; then
+            sed -i 's/\.create_ctx\b/.create_cctx/g; s/\.destroy_ctx\b/.destroy_cctx/g' \
+              drivers/block/zram/backend_lz4k.c \
+              drivers/block/zram/backend_lz4kd.c \
+              drivers/block/zram/backend_lz4k_oplus.c
+            echo "已适配 zcomp_ops 拆分接口（create_cctx/destroy_cctx）"
           fi
 
       - name: 修复 6.6 WiFi/蓝牙兼容性（三星 + 小米）
@@ -1272,9 +1383,15 @@ jobs:
           CONFIG_CRYPTO_LZO=y
           CONFIG_ZRAM_DEF_COMP_LZ4KD=y
           EOF
-          fi
-
-          if [ "${{ inputs.kernel_version }}" != "6.6" ] && [ "${{ inputs.kernel_version }}" != "5.10" ]; then
+          elif [ "${{ inputs.kernel_version }}" = "6.12" ] || [ "${{ inputs.kernel_version }}" = "6.18" ]; then
+            # 6.12/6.18 的 CONFIG_ZRAM 声明了 select ZSMALLOC（6.18 起 ZSMALLOC 为无提示隐藏符号），
+            # 只需将 CONFIG_ZRAM 提升为内建即可自动将 ZSMALLOC 提升为 =y。
+            sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
+            grep -q '^CONFIG_ZRAM=y$' "$CONFIG_FILE" || echo "CONFIG_ZRAM=y" >> "$CONFIG_FILE"
+          elif [ "${{ inputs.kernel_version }}" = "6.6" ]; then
+            echo "CONFIG_ZSMALLOC=y" >> "$CONFIG_FILE"
+            sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
+          else
             if grep -q "CONFIG_ZSMALLOC" "$CONFIG_FILE"; then
               sed -i 's/CONFIG_ZSMALLOC=m/CONFIG_ZSMALLOC=y/g' "$CONFIG_FILE"
             else
@@ -1283,24 +1400,21 @@ jobs:
             sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
           fi
 
-          if [ "${{ inputs.kernel_version }}" = "6.6" ]; then
-            echo "CONFIG_ZSMALLOC=y" >> "$CONFIG_FILE"
-            sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
-          fi
-
           if [ "${{ inputs.android_version }}" = "android14" ] || [ "${{ inputs.android_version }}" = "android15" ] || [ "${{ inputs.android_version }}" = "android16" ] || [ "${{ inputs.android_version }}" = "android17" ]; then
-            if [ -f "$KERNEL_ROOT/common/modules.bzl" ]; then
-              sed -i 's/"drivers\/block\/zram\/zram\.ko",//g; s/"mm\/zsmalloc\.ko",//g' "$KERNEL_ROOT/common/modules.bzl"
-            fi
+            # 6.12 及之前 GKI 模块清单在 modules.bzl，6.18 起迁移至 bazel/modules_private.bzl
+            for MODULE_LIST in "$KERNEL_ROOT/common/modules.bzl" "$KERNEL_ROOT/common/bazel/modules_private.bzl"; do
+              [ -f "$MODULE_LIST" ] || continue
+              sed -i '/"drivers\/block\/zram\/zram\.ko",/d; /"mm\/zsmalloc\.ko",/d' "$MODULE_LIST"
+            done
           fi
 
-          if grep -q "CONFIG_ZSMALLOC=y" "$CONFIG_FILE" && grep -q "CONFIG_ZRAM=y" "$CONFIG_FILE"; then
-            # ZRAM_BACKEND_* 仅在 6.12+ 的 Kconfig 中声明；bazel 构建的 kernel_config
-            # 会校验 fragment 中每个配置项都必须存在于 Kconfig，旧版本内核带上
-            # 这些行会直接导致编译失败，因此 6.12 以下需剔除
+          if grep -q "CONFIG_ZRAM=y" "$CONFIG_FILE"; then
+            # 6.12+ 使用直连 zcomp_ops 后端（ZRAM_BACKEND_*），不启用旧 CRYPTO_LZ4K*；
+            # 6.12 以下使用旧 crypto 接口（CRYPTO_*）。bazel kernel_config 会校验
+            # fragment 中每个配置项都必须存在于 Kconfig。
             if [ "$(printf '%s\n' "6.12" "${{ inputs.kernel_version }}" | sort -V | head -1)" = "6.12" ]; then
-              cat "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
-            else
+              grep '^CONFIG_ZRAM_BACKEND_' "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
+            elif grep -q "CONFIG_ZSMALLOC=y" "$CONFIG_FILE"; then
               grep -v '^CONFIG_ZRAM_BACKEND_' "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
             fi
           fi
@@ -1607,16 +1721,26 @@ jobs:
 
             # builtin unity 构建在非 debug 配置下强制 -g0；内核启用 gendwarfksyms 时
             # core/init.o 必须仍有 DWARF，否则在 drivers/kernelsu 处中断编译。
+            # 同时 cflags.mk 在 Clang 19+ 会追加 -std=gnu23/-std=gnu2y，使 C23 原生 bool
+            # 与内核其余 -std=gnu11 对象的 typedef _Bool bool 在 BTF 去重时无法合并，
+            # 触发 6.18 resolve_btfids --fatal_warnings 失败；移除 gnu17/gnu23/gnu2y
+            # 保持与内核一致的 gnu11 即可消除重复 BTF ID。
             CFLAGS_MK="KernelSU/kernel/kbuild-config/cflags.mk"
-            if [ -f "$CFLAGS_MK" ] && grep -qF 'CFLAGS_core/init.o += -g0' "$CFLAGS_MK" \
-              && ! grep -qF 'CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"; then
-              sed -i '/^endif # CONFIG_KSU_DEBUG$/a CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"
-              echo "已为 SukiSU-Nova unity 对象恢复内核 DWARF 调试信息"
+            if [ -f "$CFLAGS_MK" ]; then
+              if grep -qF 'CFLAGS_core/init.o += -g0' "$CFLAGS_MK" \
+                && ! grep -qF 'CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"; then
+                sed -i '/^endif # CONFIG_KSU_DEBUG$/a CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"
+                echo "已为 SukiSU-Nova unity 对象恢复内核 DWARF 调试信息"
+              fi
+              if grep -qE '^[[:space:]]*CFLAGS_core/init\.o[[:space:]]*\+=[[:space:]]*\$\(call cc-option,[[:space:]]*-std=gnu(17|2[3xy])\)' "$CFLAGS_MK"; then
+                sed -i -E '/^[[:space:]]*CFLAGS_core\/init\.o[[:space:]]*\+=[[:space:]]*\$\(call cc-option,[[:space:]]*-std=gnu(17|2[3xy])\)/d' "$CFLAGS_MK"
+                echo "已将 SukiSU-Nova unity 对象 C 标准限制为 gnu11（避免 C23 bool 触发 BTF 重复类型 ID）"
+              fi
             fi
           fi
 
           # SukiSU-Nova main 分支把 KSU_SUSFS 的 Kconfig 默认值设为 y；未集成 SUSFS
-          # （android17-6.18 没有 SUSFS 分支，或选择了禁用 SUSFS）
+          # （选择了禁用 SUSFS）
           # 时必须显式关闭，否则 kernel_includes.h 会引用不存在的 <linux/susfs.h>
           # 导致编译失败。仅在 KernelSU 源码确实声明该选项时写入，避免 fragment 校验失败。
           if [ "${{ inputs.ksu_variant }}" = "SukiSU-Nova" ] && [ "${{ inputs.ksu_mode }}" != "禁用KSU" ] \

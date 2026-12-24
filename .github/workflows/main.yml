@@ -97,7 +97,7 @@ on:
 
       # ==================== 功能开关 ====================
       use_zram:
-        description: "启用 ZRAM 压缩算法（仅 5.10~6.6，6.12/6.18 不支持）"
+        description: "启用 ZRAM 压缩算法"
         type: boolean
         default: false
       use_bbg:
@@ -151,7 +151,7 @@ on:
         type: boolean
         default: false
       build_a17_6_18:
-        description: "Android 17 - 6.18（SUSFS 未适配，固定禁用）"
+        description: "Android 17 - 6.18"
         type: boolean
         default: false
       build_all:
@@ -365,6 +365,7 @@ jobs:
       ksu_cert_hash: ${{ needs.get-manager.outputs.managerCertHash }}
       version: ${{ inputs.version }}
       build_time: ${{ inputs.build_time || '' }}
+      use_zram: ${{ inputs.use_zram }}
       use_bbg: ${{ inputs.use_bbg }}
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
@@ -392,6 +393,7 @@ jobs:
       ksu_cert_hash: ${{ needs.get-manager.outputs.managerCertHash }}
       version: ${{ inputs.version }}
       build_time: ${{ inputs.build_time || '' }}
+      use_zram: ${{ inputs.use_zram }}
       use_bbg: ${{ inputs.use_bbg }}
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
@@ -679,7 +681,7 @@ jobs:
       - name: 获取 KernelSU 提交信息
         run: |
           case "${{ inputs.kernelsu_variant }}" in
-            "SukiSU-Nova") REPO_URL="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git"; REPO_URL2="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU" ;;
+            "SukiSU-Nova") REPO_URL="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git"; REPO_URL2="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU" ;;
             "BakaSU") REPO_URL="https://github.com/Baka-SU/BakaSU.git"; REPO_URL2="https://github.com/Baka-SU/BakaSU" ;;
             "FinaSU") REPO_URL="https://github.com/LyraVoid/FinaSU.git"; REPO_URL2="https://github.com/LyraVoid/FinaSU" ;;
           esac
@@ -738,6 +740,12 @@ jobs:
               echo "COMMIT_URL_${var_name}=$COMMIT_URL" >> "$GITHUB_ENV"
             fi
           done
+          COMMIT_HASH=$(git ls-remote https://github.com/LingLuo17/susfs4ksu.git refs/heads/gki-android17-6.18 | awk '{ print $1 }')
+          if [[ -n "$COMMIT_HASH" ]]; then
+            COMMIT_URL="https://github.com/LingLuo17/susfs4ksu/commit/$COMMIT_HASH"
+            echo "COMMIT_HASH_gki_android17_6_18=$COMMIT_HASH" >> "$GITHUB_ENV"
+            echo "COMMIT_URL_gki_android17_6_18=$COMMIT_URL" >> "$GITHUB_ENV"
+          fi
 
       # ==================== 生成发布说明 ====================
       # 创建包含详细信息的发布说明文档
@@ -787,6 +795,7 @@ jobs:
           append_susfs_commit "${{ inputs.build_a14_6_1 || inputs.build_all }}" "Android 14 / 6.1" "${COMMIT_HASH_gki_android14_6_1}" "${COMMIT_URL_gki_android14_6_1}"
           append_susfs_commit "${{ inputs.build_a15_6_6 || inputs.build_all }}" "Android 15 / 6.6" "${COMMIT_HASH_gki_android15_6_6}" "${COMMIT_URL_gki_android15_6_6}"
           append_susfs_commit "${{ inputs.build_a16_6_12 || inputs.build_all }}" "Android 16 / 6.12" "${COMMIT_HASH_gki_android16_6_12}" "${COMMIT_URL_gki_android16_6_12}"
+          append_susfs_commit "${{ inputs.build_a17_6_18 || inputs.build_all }}" "Android 17 / 6.18" "${COMMIT_HASH_gki_android17_6_18}" "${COMMIT_URL_gki_android17_6_18}"
           if [ "${{ inputs.ksu_mode }}" != "关闭" ]; then
             echo "- 本次构建未集成 SUSFS" > susfs_commits.md
           elif [[ ! -s susfs_commits.md ]]; then
